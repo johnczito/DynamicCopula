@@ -1,0 +1,277 @@
+---
+title: "Section 4 forecasting study"
+subtitle: "One path per DGP, expanding window, one step ahead"
+output:
+  pdf_document:
+    toc: true
+    extra_dependencies: ["array"]
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: kable
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 9, fig.height = 3.4, out.width = "100%",
+                      dpi = 140)
+
+RDS  <- "simfcast_T200_s8675309.rds"
+res  <- readRDS(RDS)
+long <- res$long
+
+long$point <- ifelse(long$discrete, long$MAE,      long$MSE)
+long$cov   <- ifelse(long$discrete, long$COV_EQT,  long$COV_HDI)
+long$size  <- ifelse(long$discrete, long$SIZE_EQT, long$SIZE_HDI)
+
+MODS <- c("DGFC-MA", "DGFC-ECDF", "BVAR", "DLM")
+DGPS <- c("varma", "varch", "varma_copula")
+
+COL <- c(`DGFC-MA`   = "#0072B2",
+         `DGFC-ECDF` = "#56B4E9",
+         BVAR        = "#E69F00",
+         DLM         = "#CC79A7")
+
+W <- 25
+roll <- function(x) as.numeric(stats::filter(x, rep(1 / W, W), sides = 2))
+```
+
+# Setup
+
+Three data generating processes, each misspecified for the DGFC. One
+realization of length 201 per DGP, forecasts one step ahead from every
+training window of size 25 through 200, so 176 origins and two variables per
+DGP. Four competitors were used. The DGFC with the full margin adjustment, the DGFC with
+the margin frozen at the empirical CDF, a static BVAR with one lag, and a local
+level DLM.
+
+Parameters are drawn once per DGP subject to a cap of 0.90 on the companion
+spectral radius. Without the cap an unconstrained draw put varma at 0.951,
+which would have made the comparison a statement about a path near the unit root.
+
+```{r rho}
+knitr::kable(data.frame(DGP = names(res$rho),
+                        `spectral radius` = round(res$rho, 3),
+                        check.names = FALSE),
+             row.names = FALSE,
+             caption = "Persistence of the drawn parameters. VARCH has no VAR companion.")
+```
+
+# Forecast accuracy
+
+Averages over all 176 origins. Variables are reported separately because they
+sit on different scales. Smaller is better for every column except COV, where 
+0.95 is the target.
+
+```{r metric-tables, results = "asis"}
+series <- unique(long[, c("dgp", "variable", "discrete")])
+series <- series[order(match(series$dgp, DGPS), series$variable), ]
+series$label <- sprintf("%s v%d", series$dgp, series$variable)
+if (knitr::is_latex_output()) {
+  series$label <- gsub("_", "\\\\_", series$label)
+}
+
+bold <- function(x) {
+  if (knitr::is_latex_output())     paste0("\\textbf{", x, "}")
+  else if (knitr::is_html_output()) paste0("<strong>", x, "</strong>")
+  else                              paste0("**", x, "**")
+}
+
+metric_table <- function(col, target = NULL, digits = 3) {
+  m <- t(vapply(seq_len(nrow(series)), function(r) {
+    vapply(MODS, function(mod)
+      mean(long[[col]][long$dgp      == series$dgp[r] &
+                       long$variable == series$variable[r] &
+                       long$model    == mod]), numeric(1))
+  }, numeric(length(MODS))))
+  dimnames(m) <- list(series$label, MODS)
+
+  pick <- if (is.null(target)) apply(m, 1, which.min)
+          else                 apply(abs(m - target), 1, which.min)
+
+  s <- matrix(formatC(m, format = "f", digits = digits),
+              nrow = nrow(m), dimnames = dimnames(m))
+  for (r in seq_len(nrow(s))) s[r, pick[r]] <- bold(s[r, pick[r]])
+  as.data.frame(s, stringsAsFactors = FALSE)
+}
+
+caps <- list(
+  CRPS  = "CRPS. Smaller is better.",
+  size  = "Average width of the nominal 0.95 interval. Smaller is better, but only at honest coverage.",
+  cov   = "Empirical coverage of the nominal 0.95 interval. Bold is closest to nominal, not highest.",
+  point = "Point accuracy. MSE on the predictive mean for continuous variables, MAE on the median for the count variable, as in the macro and crime tables respectively. Compare within a row only."
+)
+
+AL_BASE  <- c("l", rep("r", length(MODS)))
+AL_POINT <- c("l", "c", rep("r", length(MODS)))
+FMT      <- if (knitr::is_latex_output()) "latex" else "pipe"
+
+if (knitr::is_latex_output()) {
+  NUM        <- ">{\\raggedleft\\arraybackslash}p{1.9cm}"
+  MET        <- ">{\\centering\\arraybackslash}p{0.9cm}"
+  SPEC_BASE  <- paste0("l", strrep(NUM, length(MODS)))
+  SPEC_POINT <- paste0("l", MET, strrep(NUM, length(MODS)))
+}
+
+for (nm in names(caps)) {
+  tb   <- metric_table(nm, target = if (nm == "cov") 0.95 else NULL)
+  al   <- AL_BASE
+  spec <- if (knitr::is_latex_output()) SPEC_BASE else NULL
+  if (nm == "point") {
+    tb   <- cbind(metric = ifelse(series$discrete, "MAE", "MSE"), tb)
+    al   <- AL_POINT
+    spec <- if (knitr::is_latex_output()) SPEC_POINT else NULL
+  }
+  out <- paste(knitr::kable(tb, format = FMT, booktabs = TRUE,
+                            linesep = "", escape = FALSE, align = al,
+                            label = nm, caption = caps[[nm]]),
+               collapse = "\n")
+  if (knitr::is_latex_output()) {
+    pat <- paste0("{", paste(al, collapse = ""), "}")
+    if (!grepl(pat, out, fixed = TRUE))
+      warning("column spec ", pat, " not found in kable output for ", nm)
+    out <- sub(pat, paste0("{", spec, "}"), out, fixed = TRUE)
+  }
+  cat("\n\n", out, "\n\n", sep = "")
+}
+```
+
+The DGFC holds the lowest mean CRPS on all six series. Against the BVAR it also
+produces much narrower intervals at better calibration, most visibly on varma
+variable 1, where the interval is about 8.0 wide at 0.955 coverage against the 
+BVAR's 16.8 at 1.
+
+For point forecasts, the BVAR takes both varma\_copula variables, by 1.69 against 
+1.761 on MAE and 0.442 against 0.444 on MSE.
+
+# Behaviour against training size
+
+Everything below is relative to DGFC-MA, so the vertical axis is scale free and
+the two variables of a DGP can be pooled. Above the dashed line is worse than
+the DGFC with the margin adjustment. Curves are centred rolling means over
+`r W` origins.
+
+```{r ratio-helper}
+ratio_panels <- function(column, ylab, ylim = NULL, legend_pos = "topleft") {
+  par(mfrow = c(1, 3), mar = c(4, 4, 2.5, 0.8))
+  for (g in DGPS) {
+    sub  <- long[long$dgp == g, ]
+    base <- tapply(sub[[column]][sub$model == "DGFC-MA"],
+                   sub$t[sub$model == "DGFC-MA"], mean)
+    tt   <- as.numeric(names(base))
+    cur  <- lapply(setdiff(MODS, "DGFC-MA"), function(m) {
+      x <- tapply(sub[[column]][sub$model == m], sub$t[sub$model == m], mean)
+      roll(x[names(base)] / base)
+    })
+    names(cur) <- setdiff(MODS, "DGFC-MA")
+    yl <- if (is.null(ylim)) range(unlist(cur), 1, na.rm = TRUE) else ylim
+    plot(NA, xlim = range(tt), ylim = yl, xlab = "training window size",
+         ylab = ylab, main = g, las = 1)
+    abline(h = 1, lty = 2, col = "grey50")
+    for (m in names(cur)) lines(tt, cur[[m]], col = COL[m], lwd = 2)
+    if (g == DGPS[1])
+      legend(legend_pos, names(cur), col = COL[names(cur)], lwd = 2,
+             bty = "o", box.col = NA, cex = 0.9)
+  }
+}
+```
+
+```{r fig-size, fig.cap = "Average 95 percent interval width relative to DGFC-MA."}
+ratio_panels("size", "interval width / DGFC-MA", legend_pos = "center")
+```
+
+Interval width is where the models separate and it does not close with sample
+size. The BVAR runs at roughly double the DGFC's width on varma throughout,
+and the gap is stable rather than shrinking. On varch the BVAR goes the other
+way, producing intervals narrower than the DGFC's, which is the overconfidence
+that shows up as undercoverage in the table above.
+
+```{r fig-crps, fig.cap = "Mean CRPS relative to DGFC-MA."}
+ratio_panels("CRPS", "CRPS / DGFC-MA")
+```
+
+```{r fig-cov, fig.cap = "Empirical coverage of the 95 percent interval. Dashed line is nominal."}
+par(mfrow = c(1, 3), mar = c(4, 4, 2.5, 0.8))
+for (g in DGPS) {
+  sub <- long[long$dgp == g, ]
+  tt  <- sort(unique(sub$t))
+  plot(NA, xlim = range(tt), ylim = c(0.6, 1), xlab = "training window size",
+       ylab = "coverage", main = g, las = 1)
+  abline(h = 0.95, lty = 2, col = "grey50")
+  for (m in MODS) {
+    x <- tapply(sub$cov[sub$model == m], sub$t[sub$model == m], mean)
+    lines(tt, roll(x[as.character(tt)]), col = COL[m], lwd = 2)
+  }
+  if (g == DGPS[1])
+    legend("bottomright", MODS, col = COL[MODS], lwd = 2, bty = "n", cex = 0.9)
+}
+```
+
+Coverage is near nominal for every model from the smallest window onward, apart
+from the BVAR on varch, which undercovers throughout. There is no trend to speak 
+of, so interval width is the panel to put in the paper rather than coverage against 
+sample size.
+
+# Margin adjustment against fixed ECDF
+
+Both arms come from the same posterior fit with the random number state
+restored between calls, so the latent forward simulations are identical and the
+comparison is paired at the level of the individual forecast.
+
+```{r ma-ecdf}
+ma <- long[long$model == "DGFC-MA",   ]
+ec <- long[long$model == "DGFC-ECDF", ]
+ec <- ec[match(paste(ma$dgp, ma$t, ma$variable),
+               paste(ec$dgp, ec$t, ec$variable)), ]
+
+pair <- data.frame(dgp = ma$dgp, variable = ma$variable,
+                   d_crps = ma$CRPS - ec$CRPS,
+                   d_size = ma$size - ec$size,
+                   cov_ma = ma$cov, cov_ec = ec$cov)
+
+tab <- do.call(rbind, lapply(split(pair, list(pair$dgp, pair$variable),
+                                   drop = TRUE), function(z)
+  data.frame(`MA lower CRPS` = mean(z$d_crps < 0),
+             `mean dCRPS`    = mean(z$d_crps),
+             `mean dSIZE`    = mean(z$d_size),
+             `COV MA`        = mean(z$cov_ma),
+             `COV ECDF`      = mean(z$cov_ec),
+             check.names = FALSE)))
+
+knitr::kable(tab, digits = 3,
+             caption = "Negative differences favour the margin adjustment.")
+```
+
+Inferring the margin buys calibration and costs sharpness. Coverage is higher
+in five of six series and closer to nominal, while intervals are wider in all
+six. On density forecasts the fixed ECDF is slightly ahead, with the margin
+adjustment lower on fewer than half the origins in five of six series.
+
+This is the same conclusion we reach in our current paper draft, that the benefit is
+confined to interval calibration. It does contradict a sentence in Section 5, saying 
+the simulations show fixed-margin forecasts are "similar to or worse than" the margin 
+adjustment forecasts. On these results they are similar to or slightly better on CRPS, 
+and that sentence needs rewording.
+
+Section 4 itself says density forecasts divide by DGP, "freezing $F$ being
+consistently better under the VARCH and consistently worse under the VARMA by a
+few percent either way, and neither under the VARMA copula." Here freezing $F$
+is ahead under both the VARCH and the VARMA and behind only under the VARMA
+copula.
+
+That disagreement does not make either run wrong. The earlier study used 100
+replicates across four sample sizes, while this one uses a single path per DGP 
+with an expanding window. It does mean the sentences above need to match 
+whichever study Section 4 ends up reporting.
+
+# Of Note
+
+Counting the origins on which each model is the single best by CRPS, the BVAR 
+takes varch on both variables, 41.5% and 50%, despite a worse mean. It is 
+overconfident on heavy tails, so it is often slightly best and occasionally bad, 
+and the mean penalizes that correctly. Combining the two DGFC arms, the DGFC is 
+most-often-best on four of six series. Means are the convention in both application 
+tables, so nothing here needs to change, but the question is worth being ready for.
+
+Additionally, the many origins give precision about these three
+paths, not about the three DGP families. Worth a sentence in the text.
